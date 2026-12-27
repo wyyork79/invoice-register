@@ -73,18 +73,37 @@ let ocrLib;
 async function ocr(images,progress){progress('載入 OCR 模型（首次可能需時）…',18);if(!ocrLib)ocrLib=import(asset('assets/tesseract.esm.min.js'));const {default:T}=await ocrLib;let worker;try{worker=await T.createWorker('eng',1,{workerPath:asset('assets/ocr-worker.js'),corePath:asset('assets/tesseract-core-lstm.js'),langPath:asset('assets'),gzip:true,cacheMethod:'none',workerBlobURL:false,logger:m=>{if(m.progress!==undefined)progress('OCR：'+(m.status==='recognizing text'?'辨識文字':'載入辨識模型')+'…',20+Math.round(m.progress*70));}});let text='';for(const image of images){const r=await worker.recognize(image);text+=r.data.text+'\n';}return text;}finally{if(worker)await worker.terminate();}}
 /* Rebuild rows from physical PDF text positions rather than the PDF object order. */
 function rebuildPdfLines(content){
- const positioned=content.items.filter(x=>x.str?.trim()&&x.transform?.length>=6).map(x=>({str:x.str.trim(),x:x.transform[4],y:x.transform[5],height:Math.abs(x.height||x.transform[3]||10)})).sort((a,b)=>b.y-a.y||a.x-b.x);
+ // Explicit whitespace and physical gaps preserve word boundaries; adjacent glyphs
+ // in individually positioned PDFs (and numeric values) must not gain spaces.
+ const positioned=content.items.filter(x=>x.str?.length&&x.transform?.length>=6).map(x=>({str:x.str,x:x.transform[4],y:x.transform[5],width:Math.abs(x.width||0),height:Math.abs(x.height||x.transform[3]||10)})).sort((a,b)=>b.y-a.y||a.x-b.x);
  const rows=[];
  for(const item of positioned){
+  if(!item.str.trim())continue;
   const last=rows.at(-1),tolerance=Math.min(3,Math.max(1.4,item.height*.24));
   if(last&&Math.abs(last.y-item.y)<=tolerance)last.items.push(item);else rows.push({y:item.y,items:[item]});
  }
- return rows.map(row=>row.items.sort((a,b)=>a.x-b.x).map(item=>item.str).join(' ')).join('\n');
+ // A few PDF generators emit one positioned glyph per text object.
+ const glyphs=positioned.filter(x=>x.str.trim());
+ const fragmented=glyphs.length>=30&&glyphs.filter(x=>x.str.trim().length===1).length/glyphs.length>=.65;
+ return rows.map(row=>{
+  const items=row.items.sort((a,b)=>a.x-b.x);
+  if(!fragmented)return items.map(item=>item.str.trim()).join(' ');
+  let line='',prev;
+  for(const item of items){
+   if(prev){
+    const gap=item.x-(prev.x+prev.width),spaceThreshold=Math.max(.45,Math.min(prev.height,item.height)*.13);
+    if(gap>spaceThreshold||/\s$/.test(prev.str)||/^\s/.test(item.str))line+=' ';
+   }
+   line+=item.str.trim();prev=item;
+  }
+  return line;
+ }).join('\n');
 }
 function parseInvoice(text){
  const lines=text.split(/\r?\n/).map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean),joined=lines.join('\n'),fields={};
  const head=lines.slice(0,25).join('\n');
- const isInvoice=lines.slice(0,30).some(l=>/^\s*(?:TAX\s+)?INVOICE\s*(?:[：:]|$)/i.test(l)||/^(?:發票|发票)\s*$/.test(l));
+ const invoiceHeading=lines.slice(0,30).filter(l=>!/\bpro[ -]?forma\s+invoice\b/i.test(l)).map(l=>l.match(/\b(?:tax\s+)?invoice\s+(?:(?:no\.?|number|#)\s*[:：]?\s*)?([A-Z0-9][A-Z0-9._\/-]{2,49})\s*$/i)).find(m=>m&&/\d/.test(m[1])&&!/\bpro[ -]?forma\s+invoice/i.test(m[0]));
+ const isInvoice=Boolean(invoiceHeading)||lines.slice(0,30).some(l=>/^\s*(?:TAX\s+)?INVOICE\s*(?:[：:]|$)/i.test(l)||/^(?:發票|发票)\s*$/.test(l));
  const quoted=!isInvoice&&/(?:\b(?:itemi[sz]ed\s+quotation|quotation|price\s+quotation|quote\s+no\.?|pro[ -]?forma\s+invoice)\b|報價單|报价单)/i.test(head);
  const documentType=quoted?'quotation':'invoice';
  const companySuffix=/(?:\bltd\.?\b|\blimited\b|\bco\.?\s*,?\s*ltd\.?\b|有限公司|公司|\binc\.?\b|\bllc\b|\bcorporation\b)/i;
@@ -111,6 +130,7 @@ function parseInvoice(text){
  if(company)fields.company=cleanCompany(company).slice(0,300);
  const no=joined.match(/(?:invoice\s*(?:no\.?|number|#|ref\.?|n[°º])|發票\s*(?:編號|号码|號碼|號)|发票\s*(?:编号|号码|号))\s*[:：#]?\s*([A-Z0-9][A-Z0-9._\/-]{1,49})/i);
  if(no&&!/^(date|number|no|total)$/i.test(no[1]))fields.invoice_no=no[1];
+ else if(invoiceHeading)fields.invoice_no=invoiceHeading[1];
  else if(quoted){const ref=joined.match(/(?:\b(?:quotation|quote)\s*(?:no\.?|number|ref\.?)|\b(?:[A-Z]{2,10}\s+)?ref\.|報價單編號|报价单编号)\s*[:：#]?\s*([A-Z0-9][A-Z0-9._\/-]{2,49})/i);if(ref)fields.invoice_no=ref[1];}
  // Monetary values are anchored directly after a total label; accept all decimal precision.
  const curToken='(?:HK\\s*\\$|US\\s*\\$|HKD|USD|CNY|RMB|EUR|JPY|GBP|MOP|SGD|TWD|人民幣|人民币|\\$|[¥￥€£])';
@@ -122,6 +142,7 @@ function parseInvoice(text){
   return {amount,raw:m[3],cur:m[1]||m[2]||m[4]||'',consumed:m[0].length};
  }
  const patterns=[
+  {re:/\btotal\s+amount\s+(?:due|payable)\b/ig,weight:95},
   {re:/\b(?:grand\s*total|invoice\s*total|total\s*invoice\s*amount|total\s*amount)\b|(?:價稅合計|价税合计|總金額|总金额|總計金額|总计金额|合計金額|合计金额)/ig,weight:100},
   {re:/\b(?:total\s*(?:amount\s*)?(?:due|payable)|amount\s*(?:due|payable)|net\s*(?:total|amount))\b|(?:應付金額|应付金额|應付總額|应付总额)/ig,weight:90},
   {re:/\bbalance\s*due\b/ig,weight:80},
@@ -166,6 +187,10 @@ function parseInvoice(text){
   if(y&&+m>=1&&+m<=12&&+d>=1&&+d<=31){const iso=String(y)+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0'),parsed=new Date(iso+'T00:00:00Z');if(!isNaN(parsed)&&parsed.toISOString().slice(0,10)===iso)fields.invoice_date=iso;}
  }
  const project=joined.match(/(?:^project(?:[ \t]*(?:no\.?|name|ref\.?))?|job[ \t]*no\.?|工程(?:編號|名称|名稱)?)[ \t]*[:：][ \t]*([^\n]+)/im);if(project&&project[1].trim()&&!/^(?:attn|page|date|invoice|tel|fax|po\s*no)\s*[:：]/i.test(project[1].trim()))fields.project=project[1].trim().slice(0,140);
+ if(!fields.project){
+  const row=lines.slice(0,40).find(l=>/^project\s+(?=[A-Z0-9.-]*\d)[A-Z0-9]/i.test(l));
+  if(row)fields.project=row.replace(/^project\s+/i,'').trim().slice(0,140);
+ }
  return {fields,documentType,amountSource,rounded};
 }
 
