@@ -36,7 +36,13 @@ function setBusy(v){busy=v;$('saveBtn').disabled=v||recognizing;$('saveBtn').tex
 function clickFile(inEditor=false,camera=false){const input=camera?$('cameraInput'):$('uploadInput');input.dataset.inEditor=String(inEditor);input.value='';input.click();}
 async function acceptFile(file,inEditor=false){if(!file)return;if(!inEditor||!$('editor').open)openEditor();if(!/\.(pdf|png|jpe?g|webp|heic|heif)$/i.test(file.name)){formErr('請選擇 PDF、JPG、PNG、WebP 或 HEIC 相片。');return;}if(file.size>15*1024*1024){formErr('每份文件上限 15 MB。');return;}selectedFile=file;setFileLabel();formErr('');const req=++requestId;recognizing=true;$('saveBtn').disabled=true;recognition('正在讀取文件…',false,12);
 try{const result=await recognizeFile(file,(msg,p)=>{if(req===requestId)recognition(msg,false,p);});if(req!==requestId)return;let count=0;for(const [key,val] of Object.entries(result.fields)){if(val!==''&&val!=null&&$(key)&&(!editing||!$(key).value)){if(key==='currency'&&![...$(key).options].some(o=>o.value===val))continue;$(key).value=val;count++;}}
-recognition(count?'已擷取 '+count+' 項資料（'+result.method+'）。請對照原始文件，確認公司、Invoice No.、金額及貨幣。':'未能找出可靠的發票資料，請手動填寫。',!count);
+const notices=[];
+if(result.documentType==='quotation')notices.push('注意：此文件辨識為 Quotation（報價單），並非正式 Invoice；如要記錄，請先核對。');
+if(result.amountSource)notices.push('金額來源：'+result.amountSource+'。');
+if(result.rounded)notices.push('文件金額有超過兩位有效小數，已四捨五入至兩位。');
+if(result.fields.amount===undefined)notices.push('未能可靠辨識金額，請手動輸入。');
+if(result.fields.amount!==undefined&&!result.fields.currency)notices.push('未能確定貨幣，請手動核對。');
+recognition((count?'已擷取 '+count+' 項資料（'+result.method+'）。請對照原始文件，確認公司、編號、金額及貨幣。':'未能找出可靠的發票資料，請手動填寫。')+(notices.length?'\n'+notices.join('\n'):''),!count||result.documentType==='quotation'||result.fields.amount===undefined||!result.fields.currency||result.rounded);
 }catch(e){if(req===requestId)recognition('未能自動辨識此文件：'+(e.message||'未知錯誤')+'。仍可手動輸入及儲存原始文件。',true);}finally{if(req===requestId){recognizing=false;$('saveBtn').disabled=busy;}}}
 const pdfPacks=new Map();
 class PackedPdfDataFactory{
@@ -54,28 +60,115 @@ class PackedPdfDataFactory{
 }
 async function recognizeFile(file,progress){let text='',method='PDF 文字擷取';const isPDF=/\.pdf$/i.test(file.name);let pdf;
 if(isPDF){const lib=await import(asset('assets/pdf.min.mjs'));lib.GlobalWorkerOptions.workerSrc=asset('assets/pdf.worker.min.mjs');pdf=await lib.getDocument({data:new Uint8Array(await file.arrayBuffer()),wasmUrl:asset('assets/'),useSystemFonts:true,cMapUrl:asset('assets/'),cMapPacked:true,standardFontDataUrl:asset('assets/'),useWorkerFetch:false,BinaryDataFactory:PackedPdfDataFactory,isEvalSupported:false}).promise;
-try{for(let i=1;i<=Math.min(pdf.numPages,8);i++){const p=await pdf.getPage(i),content=await p.getTextContent();let lines=[],line=[],prevY=null;for(const x of content.items){if(!x.str)continue;const y=x.transform?.[5];if(prevY!==null&&Math.abs(y-prevY)>3&&line.length){lines.push(line.join(' '));line=[];}line.push(x.str);if(x.hasEOL){lines.push(line.join(' '));line=[];prevY=null;}else prevY=y;}if(line.length)lines.push(line.join(' '));text+=lines.join('\n')+'\n';}
-if(text.trim().length>=35){return {fields:parseInvoice(text),method};}
+try{for(let i=1;i<=Math.min(pdf.numPages,8);i++){const p=await pdf.getPage(i),content=await p.getTextContent();text+=rebuildPdfLines(content)+'\n';}
+if(text.trim().length>=35){return {...parseInvoice(text),method};}
 progress('PDF 似乎係掃描文件，開始 OCR…',25);const images=[];for(let i=1;i<=Math.min(pdf.numPages,3);i++){const page=await pdf.getPage(i),v=page.getViewport({scale:Math.min(2,1600/page.getViewport({scale:1}).width)});const canvas=document.createElement('canvas');canvas.width=Math.ceil(v.width);canvas.height=Math.ceil(v.height);await page.render({canvasContext:canvas.getContext('2d'),viewport:v,canvas}).promise;images.push(canvas);}text=await ocr(images,progress);method='英文 OCR（最多首三頁）';
 }finally{await pdf.destroy();}
 }else{if(/\.(heic|heif)$/i.test(file.name)){// Safari support varies
 const img=await loadImage(file);text=await ocr([img],progress);
 }else{text=await ocr([await loadImage(file)],progress);}method='英文 OCR';}
-return {fields:parseInvoice(text),method};}
+return {...parseInvoice(text),method};}
 async function loadImage(file){const url=URL.createObjectURL(file);try{const image=new Image();image.src=url;await image.decode();const scale=Math.min(1,2200/Math.max(image.width,image.height));const canvas=document.createElement('canvas');canvas.width=Math.round(image.width*scale);canvas.height=Math.round(image.height*scale);canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);return canvas;}finally{URL.revokeObjectURL(url);}}
 let ocrLib;
 async function ocr(images,progress){progress('載入 OCR 模型（首次可能需時）…',18);if(!ocrLib)ocrLib=import(asset('assets/tesseract.esm.min.js'));const {default:T}=await ocrLib;let worker;try{worker=await T.createWorker('eng',1,{workerPath:asset('assets/ocr-worker.js'),corePath:asset('assets/tesseract-core-lstm.js'),langPath:asset('assets'),gzip:true,cacheMethod:'none',workerBlobURL:false,logger:m=>{if(m.progress!==undefined)progress('OCR：'+(m.status==='recognizing text'?'辨識文字':'載入辨識模型')+'…',20+Math.round(m.progress*70));}});let text='';for(const image of images){const r=await worker.recognize(image);text+=r.data.text+'\n';}return text;}finally{if(worker)await worker.terminate();}}
-function parseInvoice(text){const lines=text.split(/\r?\n/).map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean),joined=lines.join('\n'),fields={};
-const no=joined.match(/(?:invoice\s*(?:no\.?|number|#|ref\.?|n[°º])|發票\s*(?:編號|号码|號碼|號)|发票\s*(?:编号|号码|号))\s*[:：#]?\s*([A-Z0-9][A-Z0-9._\/-]{1,49})/i);if(no&&!/^(date|number|no|total)$/i.test(no[1]))fields.invoice_no=no[1];
-let co=lines.map((l,i)=>{const m=l.match(/^(?:supplier|vendor|seller|issued\s+by|from|company\s+name|供應商|供应商|賣方|销售方|公司名稱)\s*[:：]\s*(.+)$/i);return m?.[1]||null;}).find(Boolean);
-if(!co){let top=lines.slice(0,Math.min(10,lines.length));const bill=top.findIndex(l=>/^(bill\s*to|sold\s*to|customer|買方|客戶)/i.test(l));if(bill>=0)top=top.slice(0,bill);co=top.find(l=>/(?:\bltd\.?\b|limited\b|\bco\.?\s*,?\s*ltd|有限公司|公司|\binc\.?\b|\bllc\b|\bcorporation\b)/i.test(l)&&!/^(invoice|bill to|customer|date|tax invoice)/i.test(l)&&l.length<150);if(!co)co=top.find(l=>/\b(engineering|construction|transportation|trading|supplies|materials|services)\b/i.test(l)&&!/:/.test(l)&&l.length<100);}
-if(co)fields.company=co.replace(/^(?:TAX INVOICE|INVOICE)\s+/i,'').trim();
-let best=null;for(let i=0;i<lines.length;i++){const l=lines[i];if(/sub[ -]?total|小計|小计|tax\s+rate|unit\s+price|amount\s+paid|previous/i.test(l))continue;let weight=0;if(/(?:grand\s*total|total\s*(?:amount\s*)?(?:due|payable)|amount\s*(?:due|payable)|balance\s*due|應付(?:金額|總額)|应付(?:金额|总额)|價稅合計|价税合计|合計金額|合计金额)/i.test(l))weight=4;else if(/(?:invoice\s*total|total\s*(?:amount|payable|cost)|總(?:金額|計|額)|总(?:金额|计|额)|^合計|^合计)/i.test(l))weight=3;else if(/^(?:total|amount)\b/i.test(l))weight=2;else if(/\btotal\s*[:：]/i.test(l))weight=1;if(!weight)continue;
-const label=l.replace(/^.*?(?:grand\s*total|total(?:\s*amount)?(?:\s*(?:due|payable|cost))?|amount\s*(?:due|payable)|balance\s*due|應付(?:金額|總額)|应付(?:金额|总额)|價稅合計|价税合计|合計金額|合计金额|總(?:金額|計|額)|总(?:金额|计|额)|合計|合计|amount)\s*[:：]?/i,'');let source=label;let nums=source.match(/(?:\d{1,3}(?:[,，]\d{3})+|\d+)(?:\.\d{1,2})?/g);if(!nums&&lines[i+1]&&/^(?:HK\$|US\$|HKD|USD|CNY|RMB|\$|¥|￥)?\s*[\d,，]+(?:\.\d{1,2})?\s*$/.test(lines[i+1])){source+=lines[i+1];nums=source.match(/(?:\d{1,3}(?:[,，]\d{3})+|\d+)(?:\.\d{1,2})?/g);}if(!nums)continue;const n=Number(nums.at(-1).replace(/[,，]/g,''));if(Number.isFinite(n)&&(!best||weight>=best.weight))best={weight,n,source:l+' '+source};}
-if(best){fields.amount=best.n;const cur=(best.source+' '+joined.slice(0,1000));if(/\bUSD\b|US\$/i.test(best.source))fields.currency='USD';else if(/\bCNY\b|\bRMB\b|人民幣|人民币|￥|¥/i.test(best.source))fields.currency='CNY';else if(/\bHKD\b|HK\$/i.test(best.source))fields.currency='HKD';else if(/\bEUR\b|€/i.test(best.source))fields.currency='EUR';else if(/\bGBP\b|£/i.test(best.source))fields.currency='GBP';else if(/\b(?:USD|CNY|RMB|EUR|GBP|JPY|MOP|SGD|TWD|HKD)\b|HK\$|US\$/i.test(cur)){const found=cur.match(/\b(USD|CNY|RMB|EUR|GBP|JPY|MOP|SGD|TWD|HKD)\b|HK\$|US\$/i)[0].toUpperCase();fields.currency=({'RMB':'CNY','HK$':'HKD','US$':'USD'})[found]||found;}}
-const date=joined.match(/(?:invoice\s*date|^date|發票日期|发票日期|開票日期|开票日期)\s*[:：]?\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})/im);if(date){const x=date[1];let a=x.match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/),y,m,d;if(a){[,y,m,d]=a;}else if((a=x.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/))){[,d,m,y]=a;if(y.length===2)y='20'+y;}else{const dt=new Date(x+' UTC');if(!isNaN(dt)){y=dt.getUTCFullYear();m=dt.getUTCMonth()+1;d=dt.getUTCDate();}}if(y&&+m>=1&&+m<=12&&+d>=1&&+d<=31){const iso=String(y)+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0'),parsed=new Date(iso+'T00:00:00Z');if(!isNaN(parsed)&&parsed.toISOString().slice(0,10)===iso)fields.invoice_date=iso;}}
-const project=joined.match(/(?:^project(?:\s*(?:no\.?|name|ref\.?))?|job\s*no\.?|工程(?:編號|名称|名稱)?)\s*[:：]\s*([^\n]+)/im);if(project)fields.project=project[1].trim().slice(0,140);
-return fields;}
+/* Rebuild rows from physical PDF text positions rather than the PDF object order. */
+function rebuildPdfLines(content){
+ const positioned=content.items.filter(x=>x.str?.trim()&&x.transform?.length>=6).map(x=>({str:x.str.trim(),x:x.transform[4],y:x.transform[5],height:Math.abs(x.height||x.transform[3]||10)})).sort((a,b)=>b.y-a.y||a.x-b.x);
+ const rows=[];
+ for(const item of positioned){
+  const last=rows.at(-1),tolerance=Math.min(3,Math.max(1.4,item.height*.24));
+  if(last&&Math.abs(last.y-item.y)<=tolerance)last.items.push(item);else rows.push({y:item.y,items:[item]});
+ }
+ return rows.map(row=>row.items.sort((a,b)=>a.x-b.x).map(item=>item.str).join(' ')).join('\n');
+}
+function parseInvoice(text){
+ const lines=text.split(/\r?\n/).map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean),joined=lines.join('\n'),fields={};
+ const head=lines.slice(0,25).join('\n');
+ const isInvoice=lines.slice(0,30).some(l=>/^\s*(?:TAX\s+)?INVOICE\s*(?:[：:]|$)/i.test(l)||/^(?:發票|发票)\s*$/.test(l));
+ const quoted=!isInvoice&&/(?:\b(?:itemi[sz]ed\s+quotation|quotation|price\s+quotation|quote\s+no\.?|pro[ -]?forma\s+invoice)\b|報價單|报价单)/i.test(head);
+ const documentType=quoted?'quotation':'invoice';
+ const companySuffix=/(?:\bltd\.?\b|\blimited\b|\bco\.?\s*,?\s*ltd\.?\b|有限公司|公司|\binc\.?\b|\bllc\b|\bcorporation\b)/i;
+ const cleanCompany=v=>v.replace(/^(?:TAX INVOICE|INVOICE|QUOTATION)\s+/i,'').replace(/^["“]|["”]$/g,'').trim();
+ // Prefer explicit supplier / seller, then a cheque payee, then a business name above the customer block.
+ let company='';
+ for(const l of lines){
+  const m=l.match(/^(?:supplier|vendor|seller|issued\s+by|供應商|供应商|賣方|销售方|公司名稱)\s*[:：]\s*(.+)$/i);
+  if(m&&companySuffix.test(m[1])){company=cleanCompany(m[1]);break;}
+ }
+ if(!company){
+  const payee=joined.match(/(?:cheques?\s+(?:should\s+be\s+)?(?:made\s+)?payable\s+to|cheques?\s+(?:made\s+)?in\s+favour\s+of|payable\s+to)\s*["“]([^"”\n]{3,150})["”]/i);
+  if(payee&&companySuffix.test(payee[1]))company=cleanCompany(payee[1]);
+ }
+ const customerIndex=lines.findIndex(l=>/^(?:bill\s*to|sold\s*to|ship\s*to|invoice\s*to|to\s*[:：]|customer\s*[:：]|買方|客戶|送貨地址)/i.test(l));
+ const headerLines=lines.slice(0,customerIndex>=0?Math.min(customerIndex,25):Math.min(25,lines.length));
+ const likelyBusiness=l=>companySuffix.test(l)&&l.length>=3&&l.length<150&&!/^(?:invoice\b|quotation\b|bill\s*to\b|sold\s*to\b|ship\s*to\b|to\s*[:：]|customer\b|date\b|address\b|payment\b|bank\b|tel\b|fax\b|e-?mail\b|website\b|\d|registered\b)/i.test(l)&&!/(?:\bwww\.|https?:\/\/|@|\baccount\b|\bconditions\b|\btelephone\b|\broad\b|\bstreet\b)/i.test(l);
+ if(!company)company=headerLines.find(likelyBusiness)||'';
+ if(!company){const candidate=headerLines.find(l=>/\b(engineering|construction|transportation|trading|supplies|materials|services)\b/i.test(l)&&l.length<100&&!/[:：]|invoice|quotation|address/i.test(l));if(candidate)company=candidate;}
+ if(!company){
+  const footer=lines.slice(-12).filter(likelyBusiness);
+  company=footer.find(l=>l===l.toUpperCase())||footer.find(l=>!/(?:accepted|confirmed|for\s*&\s*on\s+behalf)/i.test(l))||'';
+ }
+ if(company)fields.company=cleanCompany(company).slice(0,300);
+ const no=joined.match(/(?:invoice\s*(?:no\.?|number|#|ref\.?|n[°º])|發票\s*(?:編號|号码|號碼|號)|发票\s*(?:编号|号码|号))\s*[:：#]?\s*([A-Z0-9][A-Z0-9._\/-]{1,49})/i);
+ if(no&&!/^(date|number|no|total)$/i.test(no[1]))fields.invoice_no=no[1];
+ else if(quoted){const ref=joined.match(/(?:\b(?:quotation|quote)\s*(?:no\.?|number|ref\.?)|\b(?:[A-Z]{2,10}\s+)?ref\.|報價單編號|报价单编号)\s*[:：#]?\s*([A-Z0-9][A-Z0-9._\/-]{2,49})/i);if(ref)fields.invoice_no=ref[1];}
+ // Monetary values are anchored directly after a total label; accept all decimal precision.
+ const curToken='(?:HK\\s*\\$|US\\s*\\$|HKD|USD|CNY|RMB|EUR|JPY|GBP|MOP|SGD|TWD|人民幣|人民币|\\$|[¥￥€£])';
+ const valuePattern=new RegExp('^\\s*[:：=]?\\s*(?:\\(\\s*('+curToken+')\\s*\\)\\s*)?(?:('+curToken+')\\s*)?([+-]?(?:\\d{1,3}(?:[,，]\\d{3})+|\\d+)(?:\\.\\d+)?)(?![\\d.,，])(?:\\s*('+curToken+'))?','i');
+ function moneyAtStart(s){
+  const m=s.match(valuePattern);if(!m)return null;
+  const after=s.slice(m[0].length);if(/^\s*(?:\/|%|kg\b|mm\b|pcs?\b|sheet\b)/i.test(after))return null;
+  const amount=Number(m[3].replace(/[,，]/g,''));if(!Number.isFinite(amount)||amount<0||amount>9999999999.99)return null;
+  return {amount,raw:m[3],cur:m[1]||m[2]||m[4]||'',consumed:m[0].length};
+ }
+ const patterns=[
+  {re:/\b(?:grand\s*total|invoice\s*total|total\s*invoice\s*amount|total\s*amount)\b|(?:價稅合計|价税合计|總金額|总金额|總計金額|总计金额|合計金額|合计金额)/ig,weight:100},
+  {re:/\b(?:total\s*(?:amount\s*)?(?:due|payable)|amount\s*(?:due|payable)|net\s*(?:total|amount))\b|(?:應付金額|应付金额|應付總額|应付总额)/ig,weight:90},
+  {re:/\bbalance\s*due\b/ig,weight:80},
+  {re:/\b(?:total|total\s*cost)\b|總計|總額|总计|总额|合計|合计/ig,weight:65},
+  ...(quoted?[{re:/\b(?:sale\s*total|total\s*sale|sale)\b/ig,weight:96}]:[]),
+  {re:/\b(?:sales\s*amount|sales\s*total)\b/ig,weight:45}
+ ];
+ const candidates=[];
+ for(let i=0;i<lines.length;i++){
+  const line=lines[i];
+  for(const {re,weight} of patterns){
+   re.lastIndex=0;
+   for(const match of line.matchAll(re)){
+    const before=line.slice(0,match.index);
+    if(/(?:sub\s*[- ]?\s*|previous\s*|estimated\s*|unit\s*|lost\s*\/\s*DBR\s*)$/i.test(before)||/(?:小計|小计)$/.test(before))continue;
+    let tail=line.slice(match.index+match[0].length);
+    let val=moneyAtStart(tail),separate=false;
+    if(!val&&/^\s*[:：]?\s*$/.test(tail)&&i+1<lines.length){
+     const following=moneyAtStart(lines[i+1]);
+     if(following&&!lines[i+1].slice(following.consumed).trim()){val=following;separate=true;}
+    }
+    if(val)candidates.push({...val,label:match[0],line,index:i,score:weight-(separate?12:0)});
+   }
+  }
+ }
+ candidates.sort((a,b)=>b.score-a.score||b.index-a.index);
+ const best=candidates[0];
+ let amountSource='',rounded=false;
+ if(best){fields.amount=Math.round((best.amount+Number.EPSILON)*100)/100;amountSource=best.label;rounded=Math.abs(fields.amount-best.amount)>1e-8;
+  const currency=(s)=>{const val=String(s||'').replace(/\s+/g,'').toUpperCase();return ({'HK$':'HKD','US$':'USD','RMB':'CNY','人民幣':'CNY','人民币':'CNY','¥':'CNY','￥':'CNY','€':'EUR','£':'GBP'})[val]||(['HKD','USD','CNY','EUR','JPY','GBP','MOP','SGD','TWD'].includes(val)?val:'');};
+  const explicit=currency(best.cur);
+  if(explicit)fields.currency=explicit;
+  else{const currLine=best.line.match(/HK\s*\$|US\s*\$|\b(?:HKD|USD|CNY|RMB|EUR|GBP|JPY|MOP|SGD|TWD)\b|人民幣|人民币|[¥￥€£]/i),currDoc=joined.match(/\b(?:HKD|USD|CNY|RMB|EUR|GBP|JPY|MOP|SGD|TWD)\b|HK\s*\$|US\s*\$|人民幣|人民币|[¥￥€£]/i);
+   const inferred=currency(currLine?.[0]||currDoc?.[0]);if(inferred)fields.currency=inferred;}
+ }
+ const datePattern=/(?:invoice\s*date|quotation\s*date|發票日期|发票日期|開票日期|开票日期|報價日期|报价日期|\bdate)\s*[:：]?\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-\s]+[A-Za-z]{3,9}[-\s]+\d{4})/ig;
+ const dateMatches=[...joined.matchAll(datePattern)];
+ const dm=dateMatches.find(m=>!/\b(?:due|delivery|payment|expiry|validity)\s*$/i.test(joined.slice(Math.max(0,m.index-15),m.index)));
+ if(dm){
+  const x=dm[1];let a=x.match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/),y,m,d;
+  if(a){[,y,m,d]=a;}else if((a=x.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/))){[,d,m,y]=a;if(y.length===2)y='20'+y;if(+m>12&&+d<=12){[m,d]=[d,m];}}else{const dt=new Date(x.replace(/-/g,' ')+' UTC');if(!isNaN(dt)){y=dt.getUTCFullYear();m=dt.getUTCMonth()+1;d=dt.getUTCDate();}}
+  if(y&&+m>=1&&+m<=12&&+d>=1&&+d<=31){const iso=String(y)+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0'),parsed=new Date(iso+'T00:00:00Z');if(!isNaN(parsed)&&parsed.toISOString().slice(0,10)===iso)fields.invoice_date=iso;}
+ }
+ const project=joined.match(/(?:^project(?:[ \t]*(?:no\.?|name|ref\.?))?|job[ \t]*no\.?|工程(?:編號|名称|名稱)?)[ \t]*[:：][ \t]*([^\n]+)/im);if(project&&project[1].trim()&&!/^(?:attn|page|date|invoice|tel|fax|po\s*no)\s*[:：]/i.test(project[1].trim()))fields.project=project[1].trim().slice(0,140);
+ return {fields,documentType,amountSource,rounded};
+}
+
 async function save(e){e.preventDefault();if(busy||recognizing)return;formErr('');if(!$('invoiceForm').reportValidity())return;const data=Object.fromEntries(fields.map(k=>[k,$(k).value]));data.received_at=new Date(data.received_at+'+08:00').toISOString();const duplicate=records.find(r=>r.id!==editing?.id&&data.invoice_no&&norm(r.company)===norm(data.company)&&norm(r.invoice_no)===norm(data.invoice_no));if(duplicate){formErr('此公司及 Invoice No. 已存在，請核對。');return;}const form=new FormData();form.append('data',JSON.stringify(data));if(selectedFile)form.append('file',selectedFile);setBusy(true);try{await api(editing?'/api/invoices/'+editing.id:'/api/invoices',{method:editing?'PUT':'POST',body:form});setBusy(false);closeEditor();showToast('已儲存發票');await load();}catch(e){formErr(e.message);}finally{setBusy(false);}}
 async function remove(){if(!editing||busy||!confirm('確定刪除此發票及原始文件？此操作不能復原。'))return;setBusy(true);try{await api('/api/invoices/'+editing.id,{method:'DELETE'});setBusy(false);closeEditor();showToast('已刪除紀錄');await load();}catch(e){formErr(e.message);}finally{setBusy(false);}}
 async function openFile(row){try{const f=await window.InvoiceStorage.attachment(row.id);if(!f)throw Error('找不到附件');const url=URL.createObjectURL(f);const a=document.createElement('a');a.href=url;a.download=row.filename||'invoice.pdf';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);}catch(e){showToast(e.message);}}
@@ -100,4 +193,19 @@ $('sampleBtn').onclick=async()=>{try{const r=await fetch(asset('sample.pdf'));if
 $('backupBtn').onclick=async()=>{try{$('backupBtn').disabled=true;const data=await window.InvoiceStorage.backup();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));a.download='Invoice_Register_Backup_'+today()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);showToast('已匯出本機備份（包括附件）');}catch(e){showToast(e.message);}finally{$('backupBtn').disabled=false;}};
 $('restoreBtn').onclick=()=>{$('restoreInput').value='';$('restoreInput').click();};
 $('restoreInput').onchange=async()=>{const f=$('restoreInput').files?.[0];if(!f)return;try{if(f.size>200*1024*1024)throw Error('備份檔超過 200 MB');const data=JSON.parse(await f.text());if(!confirm('將備份中的紀錄加入目前裝置？重複文件及發票會略過，不會覆蓋現有資料。'))return;const result=await window.InvoiceStorage.restore(data);await load();showToast('已匯入 '+result.added+' 張，略過 '+result.skipped+' 張');}catch(e){showToast('匯入失敗：'+e.message);}};
+async function checkForUpdate(){
+ const button=$('checkUpdateBtn'),current=document.querySelector('meta[name="app-version"]')?.content||'1.0.0';
+ button.disabled=true;button.textContent='Checking…';
+ try{
+  const url=new URL('version.json',baseURL);url.searchParams.set('t',String(Date.now()));
+  const res=await fetch(url.href,{cache:'no-store'});if(!res.ok)throw Error('暫時未能讀取版本資訊');
+  const remote=await res.json();if(!/^\d+\.\d+\.\d+$/.test(remote.version))throw Error('版本資訊格式不正確');
+  if(remote.version===current){showToast('已是最新版本 V'+current+' · '+(remote.updated_hkt||''));}
+  else if(!busy&&!recognizing&&!$('editor').open){
+   const target=new URL(location.href);target.searchParams.set('v',remote.version);target.searchParams.set('updated',String(Date.now()));showToast('發現 V'+remote.version+'，正在更新…');location.replace(target.href);
+  }else showToast('發現新版本，請先儲存或關閉發票，再檢查更新。');
+ }catch(e){showToast('未能檢查更新：'+(e.message||'請檢查網絡連線'));}
+ finally{button.disabled=false;button.textContent='Check Update';}
+}
+$('checkUpdateBtn').onclick=checkForUpdate;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!$('editor').open)load();});render();load();
