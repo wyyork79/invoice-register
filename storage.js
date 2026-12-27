@@ -43,5 +43,7 @@ async function backup(){const rows=await getAll();return {format:'invoice-regist
 async function restore(data){if(data?.format!=='invoice-register-local'||data.version!==1||!Array.isArray(data.records)||data.records.length>10000)throw Error('不支援的備份格式。');
  const candidates=[];for(const old of data.records){if(!old||typeof old!=='object')throw Error('無效備份紀錄');const row=normalize({...old,amount:Number(old.amount_cents)/100},crypto.randomUUID());let file={filename:'',mime:'',hash:'',blob:null};if(old.attachment_base64){if(typeof old.attachment_base64!=='string'||old.attachment_base64.length>22*1024*1024)throw Error('無效或過大的附件');const mime=mimeFor(old.filename);if(!mime)throw Error('不支援的附件格式');const bytes=decode(old.attachment_base64);if(bytes.length>15*1024*1024)throw Error('附件超過 15 MB');file={filename:sanitize(old.filename,240),mime,hash:await hashBytes(bytes),blob:new Blob([bytes],{type:mime})};}candidates.push({...row,...file});}
  return transaction('readwrite',async s=>{const rows=await asPromise(s.getAll());let added=0,skipped=0;for(const row of candidates){if(duplicate(rows,row)||(!row.invoice_no&&!row.hash&&rows.some(r=>r.company===row.company&&r.amount_cents===row.amount_cents&&r.currency===row.currency&&r.received_at===row.received_at))){skipped++;continue;}await asPromise(s.put(row));rows.push(row);added++;}return {added,skipped};});}
-root.InvoiceStorage={api,attachment,backup,restore};
+// Only the fields needed for local duplicate detection; no attachment data is returned.
+async function duplicateKeys(){return (await getAll()).map(({company,invoice_no,hash})=>({company,invoice_no,hash}));}
+root.InvoiceStorage={api,attachment,backup,restore,duplicateKeys};
 })(window);
